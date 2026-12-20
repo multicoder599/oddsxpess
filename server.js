@@ -410,6 +410,33 @@ app.get('/api/transactions/:phone', requireDB, async (req, res) => {
 });
 
 // ==========================================
+// DEPOSIT BONUS — 100% match on KES 500+, capped at KES 5,000
+// ==========================================
+const DEPOSIT_BONUS_MIN = 500;
+const DEPOSIT_BONUS_CAP = 5000;
+
+function calcDepositBonus(amount) {
+    const amt = Number(amount) || 0;
+    if (amt < DEPOSIT_BONUS_MIN) return 0;
+    return Math.min(amt, DEPOSIT_BONUS_CAP);
+}
+
+async function recordDepositBonus(user, bonus, amount, receipt) {
+    try {
+        await Transaction.create({
+            refId: "DEP-BONUS-" + receipt,
+            userPhone: user.phone,
+            type: 'bonus',
+            method: 'Deposit Bonus (100%)',
+            amount: bonus,
+            status: 'Success'
+        });
+    } catch (e) { /* duplicate bonus ref — already recorded */ }
+    await sendPushNotification(user.phone, "Deposit Bonus! 🎁", "You received KES " + bonus + " bonus on your KES " + amount + " deposit. It's in your Bonus Wallet.", "bonus");
+    return bonus;
+}
+
+// ==========================================
 // FINANCE: DEPOSIT & WITHDRAWAL
 // ==========================================
 app.post('/api/deposit', requireDB, async (req, res) => {
@@ -542,10 +569,13 @@ app.post('/api/megapay/webhook', async (req, res) => {
         }
         if (skipCredit) { console.log("⚠️ Fee tx already handled, skipping balance credit:", receipt); return; }
 
+        const depositBonus = calcDepositBonus(amount);
         user.balance += amount;
+        if (depositBonus) user.bonusBalance = (user.bonusBalance || 0) + depositBonus;
         await user.save();
+        if (depositBonus) await recordDepositBonus(user, depositBonus, amount, receipt);
 
-        await sendPushNotification(user.phone, "Deposit Successful", "Your deposit of KES " + amount + " has been credited.", "deposit");
+        await sendPushNotification(user.phone, "Deposit Successful", "Your deposit of KES " + amount + " has been credited." + (depositBonus ? " Plus KES " + depositBonus + " deposit bonus!" : ""), "deposit");
 
         try {
             await sendTelegramMessage("✅ <b>DEPOSIT CONFIRMED</b> ✅\n\n👤 <b>User:</b> " + user.phone + "\n💰 <b>Amount:</b> KES " + amount + "\n🧾 <b>Receipt:</b> " + receipt);
@@ -576,9 +606,12 @@ app.post('/api/megapay/webhook', async (req, res) => {
 async function creditDepositFromTx(tx, receiptLabel) {
     const user = await User.findOne({ phone: tx.userPhone });
     if (!user) return;
+    const depositBonus = calcDepositBonus(tx.amount);
     user.balance += tx.amount;
+    if (depositBonus) user.bonusBalance = (user.bonusBalance || 0) + depositBonus;
     await user.save();
-    await sendPushNotification(user.phone, "Deposit Successful", "Your deposit of KES " + tx.amount + " has been credited.", "deposit");
+    if (depositBonus) await recordDepositBonus(user, depositBonus, tx.amount, tx.refId);
+    await sendPushNotification(user.phone, "Deposit Successful", "Your deposit of KES " + tx.amount + " has been credited." + (depositBonus ? " Plus KES " + depositBonus + " deposit bonus!" : ""), "deposit");
     try {
         await sendTelegramMessage("✅ <b>DEPOSIT CONFIRMED</b> ✅\n\n👤 <b>User:</b> " + user.phone + "\n💰 <b>Amount:</b> KES " + tx.amount + "\n🧾 <b>Receipt:</b> " + receiptLabel + "\n♻️ <i>via status reconciliation</i>");
     } catch (tgErr) { console.error("Telegram failed (non-critical):", tgErr.message); }
@@ -855,12 +888,38 @@ app.post('/api/cashout', requireDB, async (req, res) => {
         if (ticketId && (ticketId.startsWith('CRASH-') || ticketId.startsWith('AV-'))) {
             const user = await User.findOne({ phone: userPhone });
             if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
-            user.balance += amount;
+            const bet = await Bet.findOne({ ticketId: ticketId, userPhone: userPhone });
+            if (!bet) return res.status(404).json({ success: false, message: 'Ticket not found.' });
+            if (bet.status !== 'Open') return res.status(400).json({ success: false, message: 'Ticket already settled.' });
+
+            // Compute the payout server-side so a stale/duplicated client
+            // request can never cash out twice or inflate the win.
+            let mult;
+            if (aviatorState.status === 'FLYING' && aviatorState.startTime) {
+                mult = Math.exp(0.06 * ((Date.now() - aviatorState.startTime) / 1000));
+            } else if (aviatorState.status === 'CRASHED') {
+                mult = aviatorState.crashPoint;
+            } else {
+                mult = 1.00;
+            }
+            const requestedMult = Number(req.body.multiplier);
+            if (Number.isFinite(requestedMult) && requestedMult > 0) mult = Math.min(mult, requestedMult);
+            mult = Math.max(1, Math.round(mult * 100) / 100);
+            const payout = Math.round(Number(bet.stake) * mult * 100) / 100;
+
+            // Atomic claim — only the first request settles the ticket.
+            const claimed = await Bet.findOneAndUpdate(
+                { ticketId: ticketId, status: 'Open' },
+                { $set: { status: 'Cashed Out' } },
+                { new: true }
+            );
+            if (!claimed) return res.status(400).json({ success: false, message: 'Ticket already settled.' });
+
+            user.balance += payout;
             await user.save();
-            await Bet.updateOne({ ticketId: ticketId }, { $set: { status: 'Cashed Out' } });
-            await Transaction.create({ refId: ticketId + '-WIN', userPhone, type: 'win', method: 'Crash Win', amount: amount });
-            sendPushNotification(user.phone, "Crash Cashout! ✈️", "You cashed out KES " + amount.toFixed(2) + ".", "cashout");
-            return res.json({ success: true, message: 'Cashout successful', newBalance: user.balance });
+            await Transaction.create({ refId: ticketId + '-WIN', userPhone, type: 'win', method: 'Crash Win', amount: payout });
+            sendPushNotification(user.phone, "Crash Cashout! ✈️", "You cashed out KES " + payout.toFixed(2) + " at " + mult.toFixed(2) + "x.", "cashout");
+            return res.json({ success: true, message: 'Cashout successful', newBalance: user.balance, multiplier: mult, payout: payout });
         }
         const bet = await Bet.findOne({ ticketId: ticketId, userPhone: userPhone });
         if (!bet) return res.status(404).json({ success: false, message: 'Ticket not found.' });
@@ -1708,7 +1767,13 @@ function runAviatorLoop() {
                 aviatorState.history.unshift(aviatorState.crashPoint);
                 if(aviatorState.history.length > 20) aviatorState.history.pop();
                 if (dbConnected) {
-                    Bet.updateMany({ type: 'Aviator', status: 'Open' }, { $set: { status: 'Lost' } }).catch(function(e){});
+                    // Only settle bets that were placed before this flight
+                    // took off — a bet placed during the 4s crash break is
+                    // boarding for the NEXT round, not this one.
+                    Bet.updateMany(
+                        { type: 'Aviator', status: 'Open', createdAt: { $lte: new Date(aviatorState.startTime) } },
+                        { $set: { status: 'Lost' } }
+                    ).catch(function(e){});
                 }
                 setTimeout(function() {
                     aviatorState.status = 'WAITING';
@@ -1723,6 +1788,7 @@ runAviatorLoop();
 app.get('/api/aviator/state', function(req, res) {
     res.json({
         success: true,
+        serverTime: Date.now(),
         status: aviatorState.status,
         startTime: aviatorState.startTime,
         crashPoint: aviatorState.status === 'CRASHED' ? aviatorState.crashPoint : null,
@@ -1741,7 +1807,19 @@ app.post('/api/aviator/bet', requireDB, async (req, res) => {
             await user.save();
             await Transaction.create({ refId: "CRASH-REF-" + Date.now(), userPhone: userPhone, type: 'refund', method: 'Crash Refund', amount: Math.abs(betAmt) });
             await Bet.findOneAndDelete({ userPhone: userPhone, type: 'Aviator', status: 'Open' });
-            return res.json({ success: true, newBalance: user.balance });
+            return res.json({ success: true, newBalance: user.balance, bonusBalance: user.bonusBalance || 0 });
+        }
+        if (aviatorState.status === 'FLYING') {
+            return res.status(400).json({ success: false, message: "Round in progress — wait for the next round." });
+        }
+        if (!(betAmt >= 10)) {
+            return res.status(400).json({ success: false, message: "Minimum Aviator bet is KES 10." });
+        }
+        // One Aviator bet per round — protects against double-taps / retries
+        // after a lost response.
+        const existingBet = await Bet.findOne({ userPhone: userPhone, type: 'Aviator', status: 'Open' });
+        if (existingBet) {
+            return res.status(400).json({ success: false, message: "You already have a bet for this round.", ticketId: existingBet.ticketId, newBalance: user.balance, bonusBalance: user.bonusBalance || 0 });
         }
         const totalAvailable = user.balance + (user.bonusBalance || 0);
         if (totalAvailable >= betAmt) {
@@ -1762,7 +1840,7 @@ app.post('/api/aviator/bet', requireDB, async (req, res) => {
                 selections: [{ match: "Crash Round", market: "Crash", pick: "Auto", odds: 1.0 }]
             });
             await sendTelegramMessage("✈️ <b>NEW AVIATOR BET</b> ✈️\n\n👤 <b>User:</b> " + userPhone + "\n💸 <b>Stake:</b> KES " + betAmt + "\n🎫 <b>Ticket:</b> " + tId);
-            res.json({ success: true, newBalance: user.balance });
+            res.json({ success: true, newBalance: user.balance, bonusBalance: user.bonusBalance || 0, ticketId: tId });
         } else {
             res.status(400).json({ success: false, message: "Insufficient Funds" });
         }
