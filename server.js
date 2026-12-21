@@ -891,6 +891,12 @@ app.post('/api/cashout', requireDB, async (req, res) => {
             const bet = await Bet.findOne({ ticketId: ticketId, userPhone: userPhone });
             if (!bet) return res.status(404).json({ success: false, message: 'Ticket not found.' });
             if (bet.status !== 'Open') return res.status(400).json({ success: false, message: 'Ticket already settled.' });
+            // A bet placed mid-flight is boarding the NEXT round; don't pay it
+            // at the current round's multiplier.
+            const betRound = Number(bet.selections && bet.selections[0] && bet.selections[0].round) || 0;
+            if (aviatorState.status === 'FLYING' && betRound > aviatorState.roundId) {
+                return res.status(400).json({ success: false, message: 'This bet is boarding the next round.' });
+            }
 
             // Compute the payout server-side so a stale/duplicated client
             // request can never cash out twice or inflate the win.
@@ -1749,13 +1755,15 @@ let aviatorState = {
     status: 'WAITING',
     startTime: 0,
     crashPoint: 1.00,
-    history: [1.24, 3.87, 11.20, 1.01, 6.42]
+    history: [1.24, 3.87, 11.20, 1.01, 6.42],
+    roundId: 0
 };
 
 function runAviatorLoop() {
     if (aviatorState.status === 'WAITING') {
         setTimeout(function() {
             aviatorState.status = 'FLYING';
+            aviatorState.roundId++;
             aviatorState.startTime = Date.now();
             const winChance = (globalConfig.aviatorWinChance || 30) / 100;
             aviatorState.crashPoint = Math.random() < winChance
@@ -1785,15 +1793,36 @@ function runAviatorLoop() {
 }
 runAviatorLoop();
 
-app.get('/api/aviator/state', function(req, res) {
-    res.json({
+app.get('/api/aviator/state', async function(req, res) {
+    const payload = {
         success: true,
         serverTime: Date.now(),
         status: aviatorState.status,
         startTime: aviatorState.startTime,
         crashPoint: aviatorState.status === 'CRASHED' ? aviatorState.crashPoint : null,
-        history: aviatorState.history
-    });
+        history: aviatorState.history,
+        roundId: aviatorState.roundId,
+        bets: []
+    };
+    // Live "ALL BETS" board — masked phone numbers, never full numbers.
+    if (dbConnected) {
+        try {
+            const openQuery = Bet.find({ type: 'Aviator', status: 'Open' })
+                .sort({ createdAt: 1 }).limit(60).select('ticketId userPhone stake').maxTimeMS(1500);
+            const openBets = await Promise.race([
+                openQuery,
+                new Promise(function(resolve) { setTimeout(function() { resolve(null); }, 1800); })
+            ]);
+            if (Array.isArray(openBets)) {
+                payload.bets = openBets.map(function(b) {
+                    const digits = String(b.userPhone || '').replace(/\D/g, '');
+                    const masked = digits.length >= 6 ? digits.slice(0, 3) + '***' + digits.slice(-2) : 'Player';
+                    return { id: b.ticketId, name: masked, amount: Number(b.stake) || 0, cashed: false };
+                });
+            }
+        } catch (e) { payload.bets = []; }
+    }
+    res.json(payload);
 });
 
 app.post('/api/aviator/bet', requireDB, async (req, res) => {
@@ -1809,18 +1838,17 @@ app.post('/api/aviator/bet', requireDB, async (req, res) => {
             await Bet.findOneAndDelete({ userPhone: userPhone, type: 'Aviator', status: 'Open' });
             return res.json({ success: true, newBalance: user.balance, bonusBalance: user.bonusBalance || 0 });
         }
-        if (aviatorState.status === 'FLYING') {
-            return res.status(400).json({ success: false, message: "Round in progress — wait for the next round." });
+        if (!(betAmt >= 100)) {
+            return res.status(400).json({ success: false, message: "Minimum Aviator bet is KES 100." });
         }
-        if (!(betAmt >= 10)) {
-            return res.status(400).json({ success: false, message: "Minimum Aviator bet is KES 10." });
+        // Two bet slots, like Aviator's twin panels. Bets placed while a round
+        // is flying board the next round (createdAt > startTime keeps them open
+        // through the current crash settlement).
+        const openCount = await Bet.countDocuments({ userPhone: userPhone, type: 'Aviator', status: 'Open' });
+        if (openCount >= 2) {
+            return res.status(400).json({ success: false, message: "Both Aviator bet slots are already in play.", newBalance: user.balance, bonusBalance: user.bonusBalance || 0 });
         }
-        // One Aviator bet per round — protects against double-taps / retries
-        // after a lost response.
-        const existingBet = await Bet.findOne({ userPhone: userPhone, type: 'Aviator', status: 'Open' });
-        if (existingBet) {
-            return res.status(400).json({ success: false, message: "You already have a bet for this round.", ticketId: existingBet.ticketId, newBalance: user.balance, bonusBalance: user.bonusBalance || 0 });
-        }
+        const forRound = aviatorState.roundId + 1;
         const totalAvailable = user.balance + (user.bonusBalance || 0);
         if (totalAvailable >= betAmt) {
             let remainingStake = betAmt;
@@ -1832,18 +1860,44 @@ app.post('/api/aviator/bet', requireDB, async (req, res) => {
                 user.balance -= remainingStake;
             }
             await user.save();
-            const tId = "CRASH-BET-" + Date.now();
+            const tId = "CRASH-BET-" + Date.now() + "-" + Math.floor(Math.random() * 900 + 100);
             await Transaction.create({ refId: tId, userPhone: userPhone, type: 'bet', method: 'Crash Bet', amount: -betAmt });
             await Bet.create({
                 ticketId: tId, userPhone: user.phone, stake: betAmt,
                 potentialWin: 0, type: 'Aviator', status: 'Open',
-                selections: [{ match: "Crash Round", market: "Crash", pick: "Auto", odds: 1.0 }]
+                selections: [{ match: "Crash Round", market: "Crash", pick: "Auto", odds: 1.0, round: forRound }]
             });
             await sendTelegramMessage("✈️ <b>NEW AVIATOR BET</b> ✈️\n\n👤 <b>User:</b> " + userPhone + "\n💸 <b>Stake:</b> KES " + betAmt + "\n🎫 <b>Ticket:</b> " + tId);
-            res.json({ success: true, newBalance: user.balance, bonusBalance: user.bonusBalance || 0, ticketId: tId });
+            res.json({ success: true, newBalance: user.balance, bonusBalance: user.bonusBalance || 0, ticketId: tId, forRound: forRound });
         } else {
             res.status(400).json({ success: false, message: "Insufficient Funds" });
         }
+    } catch(e) { res.status(500).json({ success: false }); }
+});
+
+// Cancel is only possible before takeoff — once the plane is in the air the
+// player must cash out instead.
+app.post('/api/aviator/bet/cancel', requireDB, async (req, res) => {
+    try {
+        const { userPhone, ticketId } = req.body;
+        const bet = await Bet.findOne({ ticketId: ticketId, userPhone: userPhone, type: 'Aviator', status: 'Open' });
+        if (!bet) return res.status(400).json({ success: false, message: "Bet not found or already settled." });
+        if (aviatorState.status === 'FLYING' && new Date(bet.createdAt).getTime() <= aviatorState.startTime) {
+            return res.status(400).json({ success: false, message: "Plane already took off — cash out instead." });
+        }
+        const claimed = await Bet.findOneAndUpdate(
+            { ticketId: ticketId, status: 'Open' },
+            { $set: { status: 'Cancelled' } },
+            { new: true }
+        );
+        if (!claimed) return res.status(400).json({ success: false, message: "Bet already settled." });
+        const refund = Number(claimed.stake) || 0;
+        const user = await User.findOne({ phone: userPhone });
+        if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+        user.balance += refund;
+        await user.save();
+        await Transaction.create({ refId: "AV-CANCEL-" + ticketId, userPhone: userPhone, type: 'refund', method: 'Aviator Cancel', amount: refund });
+        res.json({ success: true, newBalance: user.balance, refunded: refund });
     } catch(e) { res.status(500).json({ success: false }); }
 });
 
